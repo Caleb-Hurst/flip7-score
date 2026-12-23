@@ -15,7 +15,37 @@ const MIME = {
   ".js": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".ico": "image/x-icon",
+  ".m4a": "audio/mp4",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
 };
+
+const SOUNDS_DIR = path.join(__dirname, "sounds");
+const SOUND_FILE = /\.(m4a|mp3|wav|ogg)$/i;
+
+/**
+ * Real audio clips, by sound name: sounds/<name>/*.m4a etc. Read fresh each
+ * time so clips dropped into the folder go live without a restart.
+ */
+function listSounds() {
+  const out = {};
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(SOUNDS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
+  } catch {
+    return out;
+  }
+  for (const dir of dirs) {
+    const files = fs
+      .readdirSync(path.join(SOUNDS_DIR, dir.name))
+      .filter((f) => SOUND_FILE.test(f))
+      .sort()
+      .map((f) => `/sounds/${encodeURIComponent(dir.name)}/${encodeURIComponent(f)}`);
+    if (files.length) out[dir.name] = files;
+  }
+  return out;
+}
 
 /**
  * token is the secret a phone got when it joined as this player; null means
@@ -179,6 +209,7 @@ function getState() {
 const TAUNT_SOUNDS = {
   honk: "🤡", fart: "💨", quack: "🦆", chicken: "🐔", moo: "🐄", rimshot: "🥁", trombone: "🎺",
   snore: "😴", crickets: "🦗", kiss: "💋", clap: "👏", boing: "🤪", airhorn: "📢",
+  burp: "🤢", laugh: "😂", bruh: "😐", boo: "👎", meow: "🐱", bark: "🐶", whistle: "😏",
 };
 
 /** One player sends a funny emoji + sound to another player's phone. */
@@ -296,6 +327,20 @@ function setAvatar(id, raw) {
   const avatar = cleanAvatar(raw);
   if (!avatar) return { error: "Pick one of the avatars" };
   player.avatar = avatar;
+  saveState();
+  return { ok: true, state: getState() };
+}
+
+/** Rename a player. Names stay unique (ignoring case) because joining matches on them. */
+function renamePlayer(id, raw) {
+  const player = players.find((p) => p.id === id);
+  if (!player) return { error: "Player not found" };
+  const name = String(raw || "").trim().slice(0, 24);
+  if (!name) return { error: "Type a name" };
+  if (players.some((p) => p.id !== id && p.name.toLowerCase() === name.toLowerCase())) {
+    return { error: "Someone already has that name" };
+  }
+  player.name = name;
   saveState();
   return { ok: true, state: getState() };
 }
@@ -665,7 +710,13 @@ function sendJson(res, status, payload) {
 }
 
 function serveStatic(req, res) {
-  let urlPath = req.url.split("?")[0];
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent(req.url.split("?")[0]);
+  } catch {
+    res.writeHead(400).end("Bad request");
+    return;
+  }
   if (urlPath === "/") urlPath = "/index.html";
 
   const filePath = path.join(
@@ -713,6 +764,11 @@ async function handleApi(req, res) {
   }
 
   const who = whoIs(req);
+
+  if (req.method === "GET" && pathname === "/api/sounds") {
+    sendJson(res, 200, { sounds: listSounds() });
+    return;
+  }
 
   if (req.method === "GET" && pathname === "/api/me") {
     const allowance = tauntAllowance(who.player ? who.player.id : who.host ? "host" : "nobody");
@@ -807,6 +863,12 @@ async function handleApi(req, res) {
   const avatarMatch = pathname.match(/^\/api\/players\/([^/]+)\/avatar$/);
   if (req.method === "POST" && avatarMatch) {
     sendJson(res, 200, canEdit(who, avatarMatch[1]) ? setAvatar(avatarMatch[1], body.avatar) : NOT_YOURS);
+    return;
+  }
+
+  const nameMatch = pathname.match(/^\/api\/players\/([^/]+)\/name$/);
+  if (req.method === "POST" && nameMatch) {
+    sendJson(res, 200, canEdit(who, nameMatch[1]) ? renamePlayer(nameMatch[1], body.name) : NOT_YOURS);
     return;
   }
 

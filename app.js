@@ -463,7 +463,7 @@ function render() {
           isMe
             ? `<button type="button" class="avatar avatar-btn" aria-label="Change your avatar" title="Change your avatar">${player.avatar || "🙂"}</button>`
             : `<span class="avatar" aria-hidden="true">${player.avatar || ""}</span>`
-        }${escapeHtml(player.name)}${player.fortune ? `<span class="fortune-chip" title="Correct bust predictions">🔮${player.fortune}</span>` : ""}${isLastPlace ? '<span class="clown" aria-hidden="true">🤡</span>' : ""}${isMe ? '<span class="you-tag">You</span>' : ""}</span>
+        }${escapeHtml(player.name)}${player.fortune ? `<span class="fortune-chip" title="Correct bust predictions">🔮${player.fortune}</span>` : ""}${isLastPlace ? '<span class="clown" aria-hidden="true">🤡</span>' : ""}${isMe ? '<span class="you-tag">You</span><button type="button" class="btn-edit-name" aria-label="Edit your name and avatar" title="Edit your name">✏️</button>' : ""}</span>
         ${isFirstPlace && !isSaving ? '<span class="first-place-badge">1st</span>' : ""}
         ${isLastPlace && !isSaving ? '<span class="last-place-badge">Clown 🤡</span>' : ""}
         ${isWinner && !isSaving ? '<span class="winner-badge">200+</span>' : ""}
@@ -525,12 +525,15 @@ function render() {
         <button type="button" class="btn btn-flip7 flip7-btn" aria-label="Flip 7: add the card total plus a ${FLIP7_BONUS} point bonus for ${escapeHtml(player.name)}" ${isSaving ? "disabled" : ""}>
           Flip 7<span class="flip7-bonus">+${FLIP7_BONUS}</span>
         </button>
-      </div>` : ""}
+      </div>
+      <button type="button" class="btn btn-cards cards-btn" ${isSaving ? "disabled" : ""}>
+        🃏 Count my cards
+      </button>` : ""}
     `;
 
-    card.querySelector(".avatar-btn")?.addEventListener("click", () => {
-      openAvatarPicker();
-    });
+    card.querySelectorAll(".avatar-btn, .btn-edit-name").forEach((btn) =>
+      btn.addEventListener("click", () => openAvatarPicker())
+    );
 
     card.querySelector(".unlock-player")?.addEventListener("click", () => {
       unlockPlayer(player.id);
@@ -565,6 +568,12 @@ function render() {
         addPointsBtn.addEventListener("click", submitPoints);
         card.querySelector(".flip7-btn").addEventListener("click", () => {
           addPoints(player.id, pointsInput.value, true);
+        });
+        card.querySelector(".cards-btn")?.addEventListener("click", async () => {
+          const picked = await openCardPicker(player.name);
+          if (!picked) return;
+          // A Flip 7 goes through the usual path, which adds the bonus itself.
+          addPoints(player.id, String(picked.cardPoints), picked.flip7, { confirmed: true });
         });
         pointsInput.addEventListener("keydown", (e) => {
           if (e.key === "Enter") {
@@ -616,6 +625,7 @@ function getAudio() {
 function unlockAudio() {
   const ctx = getAudio();
   if (!ctx) return;
+  preloadClips();
   if (ctx.state !== "running") ctx.resume().catch(() => {});
   try {
     const src = ctx.createBufferSource();
@@ -647,13 +657,19 @@ async function withAudio(play) {
   }
 }
 
+// Each sound plays a slightly different pitch every time, on top of picking a
+// random variant, so nothing sounds the same twice in a row.
+let pitchJitter = 1;
+const jitter = (amount) => 1 + (Math.random() * 2 - 1) * amount;
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
+
 function tone(ctx, { freq, at, dur, type = "square", vol = 0.2, to, wobble, cutoff = 2400, out }) {
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   const filter = ctx.createBiquadFilter();
   osc.type = type;
-  osc.frequency.setValueAtTime(freq, at);
-  if (to) osc.frequency.exponentialRampToValueAtTime(to, at + dur);
+  osc.frequency.setValueAtTime(freq * pitchJitter, at);
+  if (to) osc.frequency.exponentialRampToValueAtTime(to * pitchJitter, at + dur);
   if (wobble) {
     const lfo = ctx.createOscillator();
     const lfoGain = ctx.createGain();
@@ -674,17 +690,22 @@ function tone(ctx, { freq, at, dur, type = "square", vol = 0.2, to, wobble, cuto
   osc.stop(at + dur + 0.05);
 }
 
-function noiseBurst(ctx, { at, dur, vol = 0.2, from = 3000, to = 300 }) {
-  const len = Math.floor(ctx.sampleRate * dur);
+function noiseSource(ctx, dur) {
+  const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
   const buf = ctx.createBuffer(1, len, ctx.sampleRate);
   const data = buf.getChannelData(0);
   for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
   const src = ctx.createBufferSource();
   src.buffer = buf;
+  return src;
+}
+
+function noiseBurst(ctx, { at, dur, vol = 0.2, from = 3000, to = 300 }) {
+  const src = noiseSource(ctx, dur);
   const filter = ctx.createBiquadFilter();
   filter.type = "bandpass";
-  filter.frequency.setValueAtTime(from, at);
-  filter.frequency.exponentialRampToValueAtTime(to, at + dur);
+  filter.frequency.setValueAtTime(from * pitchJitter, at);
+  filter.frequency.exponentialRampToValueAtTime(to * pitchJitter, at + dur);
   const gain = ctx.createGain();
   gain.gain.setValueAtTime(vol, at);
   gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
@@ -692,75 +713,525 @@ function noiseBurst(ctx, { at, dur, vol = 0.2, from = 3000, to = 300 }) {
   src.start(at);
 }
 
-let sirenGain = null;
+/**
+ * A fluttering, buzzy blast: a low buzz plus breathy noise, chopped up by a
+ * fast on/off flutter. The building block for farts, burps and raspberries.
+ */
+function flutter(ctx, { at, dur, from, to = from, rate = 30, rateTo = rate, vol = 0.35, cutoff = 600, noise = 0.15, wet = 0 }) {
+  const amp = ctx.createGain();
+  amp.gain.value = 0.55;
+  const lfo = ctx.createOscillator();
+  lfo.type = "square";
+  lfo.frequency.setValueAtTime(rate, at);
+  lfo.frequency.linearRampToValueAtTime(rateTo, at + dur);
+  const lfoDepth = ctx.createGain();
+  lfoDepth.gain.value = 0.45;
+  lfo.connect(lfoDepth).connect(amp.gain);
 
-const sfx = {
+  const osc = ctx.createOscillator();
+  osc.type = "sawtooth";
+  osc.frequency.setValueAtTime(from * pitchJitter, at);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(20, to * pitchJitter), at + dur);
+  // a little random drift makes it sound less like a synth
+  const drift = ctx.createOscillator();
+  const driftDepth = ctx.createGain();
+  drift.frequency.value = rand(3, 9);
+  driftDepth.gain.value = from * 0.12;
+  drift.connect(driftDepth).connect(osc.frequency);
+  osc.connect(amp);
+
+  const breath = noiseSource(ctx, dur + 0.05);
+  const breathGain = ctx.createGain();
+  breathGain.gain.value = noise + wet;
+  breath.connect(breathGain).connect(amp);
+
+  const filter = ctx.createBiquadFilter();
+  filter.type = "lowpass";
+  filter.frequency.setValueAtTime(cutoff * pitchJitter, at);
+  filter.Q.value = 4 + wet * 20;
+  const env = ctx.createGain();
+  env.gain.setValueAtTime(0.0001, at);
+  env.gain.exponentialRampToValueAtTime(vol, at + 0.025);
+  env.gain.setValueAtTime(vol, at + dur * 0.7);
+  env.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+  amp.connect(filter).connect(env).connect(masterGain);
+
+  [lfo, osc, drift, breath].forEach((n) => {
+    n.start(at);
+    n.stop(at + dur + 0.05);
+  });
+}
+
+/* ---------- Real audio clips (sounds/<name>/*.m4a) ---------- */
+
+/** name -> list of clip URLs, from the server. */
+let soundFiles = {};
+/** url -> decoded AudioBuffer, or a Promise while it loads. */
+const clipCache = new Map();
+
+async function loadSoundList() {
+  try {
+    const res = await fetch("/api/sounds", { cache: "no-store" });
+    const data = await res.json();
+    soundFiles = data.sounds || {};
+  } catch {
+    soundFiles = {};
+  }
+}
+
+function loadClip(url) {
+  if (clipCache.has(url)) return clipCache.get(url);
+  const ctx = getAudio();
+  if (!ctx) return null;
+  const pending = fetch(url)
+    .then((r) => r.arrayBuffer())
+    .then((bytes) => new Promise((resolve, reject) => ctx.decodeAudioData(bytes, resolve, reject)))
+    .then((buffer) => {
+      clipCache.set(url, buffer);
+      return buffer;
+    })
+    .catch(() => {
+      clipCache.delete(url);
+      return null;
+    });
+  clipCache.set(url, pending);
+  return pending;
+}
+
+let clipsPreloaded = false;
+function preloadClips() {
+  if (clipsPreloaded || !getAudio()) return;
+  clipsPreloaded = true;
+  loadSoundList().then(() => Object.values(soundFiles).flat().forEach(loadClip));
+}
+
+function playClip(ctx, buffer, at) {
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.playbackRate.value = jitter(0.06);
+  const gain = ctx.createGain();
+  gain.gain.value = 1.1;
+  src.connect(gain).connect(masterGain);
+  src.start(at);
+}
+
+/* ---------- Synthesized variants ---------- */
+
+const fartVariants = [
+  // the classic
+  (ctx, t) => flutter(ctx, { at: t, dur: 0.8, from: 95, to: 60, rate: 26, rateTo: 18 }),
+  // tiny squeaker
+  (ctx, t) => flutter(ctx, { at: t, dur: 0.3, from: 260, to: 190, rate: 45, vol: 0.25, cutoff: 1400, noise: 0.05 }),
+  // the tuba: long, low, proud
+  (ctx, t) => flutter(ctx, { at: t, dur: 1.7, from: 62, to: 44, rate: 16, rateTo: 9, vol: 0.42, cutoff: 420 }),
+  // machine gun
+  (ctx, t) => {
+    for (let i = 0; i < 7; i++) {
+      flutter(ctx, { at: t + i * 0.13, dur: 0.1, from: rand(85, 130), to: rand(60, 80), rate: 40, vol: 0.34 });
+    }
+  },
+  // the wet one
+  (ctx, t) => flutter(ctx, { at: t, dur: 0.9, from: 80, to: 52, rate: 22, rateTo: 34, wet: 0.35, noise: 0.25, cutoff: 520 }),
+  // the question? (rises at the end)
+  (ctx, t) => flutter(ctx, { at: t, dur: 0.75, from: 70, to: 150, rate: 20, rateTo: 34 }),
+  // pfft... pfft... PFFFFFFT
+  (ctx, t) => {
+    flutter(ctx, { at: t, dur: 0.12, from: 120, to: 100, rate: 38, vol: 0.28 });
+    flutter(ctx, { at: t + 0.28, dur: 0.12, from: 115, to: 95, rate: 38, vol: 0.3 });
+    flutter(ctx, { at: t + 0.6, dur: 1.0, from: 105, to: 55, rate: 30, rateTo: 14, vol: 0.4 });
+  },
+  // silent but deadly
+  (ctx, t) => {
+    noiseBurst(ctx, { at: t, dur: 1.6, vol: 0.22, from: 900, to: 380 });
+    flutter(ctx, { at: t + 0.2, dur: 1.2, from: 50, to: 42, rate: 9, vol: 0.12, cutoff: 260, noise: 0.3 });
+  },
+  // the long squeal
+  (ctx, t) => flutter(ctx, { at: t, dur: 1.3, from: 170, to: 240, rate: 34, rateTo: 50, vol: 0.28, cutoff: 1500, noise: 0.06 }),
+  // the motorboat
+  (ctx, t) => flutter(ctx, { at: t, dur: 1.4, from: 58, to: 50, rate: 11, rateTo: 13, vol: 0.4, cutoff: 380, noise: 0.2 }),
+  // the trumpet duet
+  (ctx, t) => {
+    flutter(ctx, { at: t, dur: 0.4, from: 140, to: 130, rate: 30, vol: 0.32, cutoff: 900 });
+    flutter(ctx, { at: t + 0.42, dur: 0.7, from: 95, to: 70, rate: 24, vol: 0.36 });
+  },
+  // the stair-step
+  (ctx, t) => {
+    [130, 110, 92, 76, 62].forEach((f, i) =>
+      flutter(ctx, { at: t + i * 0.17, dur: 0.16, from: f, to: f * 0.92, rate: 32, vol: 0.34 })
+    );
+  },
+];
+
+const SYNTH = {
   // wah... wah... wah... waaaaah
-  trombone: () =>
-    withAudio((ctx, t) => {
+  trombone: [
+    (ctx, t) => {
       [311, 294, 277].forEach((f, i) =>
         tone(ctx, { freq: f, at: t + i * 0.5, dur: 0.45, type: "sawtooth", vol: 0.25, cutoff: 1200 })
       );
-      tone(ctx, {
-        freq: 262, to: 245, at: t + 1.5, dur: 1.4, type: "sawtooth", vol: 0.25,
-        cutoff: 1200, wobble: { rate: 6, depth: 8 },
-      });
-    }),
+      tone(ctx, { freq: 262, to: 245, at: t + 1.5, dur: 1.4, type: "sawtooth", vol: 0.25, cutoff: 1200, wobble: { rate: 6, depth: 8 } });
+    },
+    // fast and sarcastic
+    (ctx, t) => {
+      [392, 370, 349].forEach((f, i) =>
+        tone(ctx, { freq: f, at: t + i * 0.22, dur: 0.2, type: "sawtooth", vol: 0.24, cutoff: 1400 })
+      );
+      tone(ctx, { freq: 330, to: 290, at: t + 0.66, dur: 0.9, type: "sawtooth", vol: 0.24, cutoff: 1400, wobble: { rate: 8, depth: 10 } });
+    },
+    // the long slide down
+    (ctx, t) =>
+      tone(ctx, { freq: 330, to: 110, at: t, dur: 1.6, type: "sawtooth", vol: 0.26, cutoff: 1100, wobble: { rate: 5, depth: 6 } }),
+    // wah-wahhh plus a little raspberry
+    (ctx, t) => {
+      tone(ctx, { freq: 294, at: t, dur: 0.4, type: "sawtooth", vol: 0.24, cutoff: 1200 });
+      tone(ctx, { freq: 262, to: 233, at: t + 0.45, dur: 1.0, type: "sawtooth", vol: 0.24, cutoff: 1200, wobble: { rate: 6, depth: 8 } });
+      flutter(ctx, { at: t + 1.5, dur: 0.5, from: 140, to: 100, rate: 40, vol: 0.25, cutoff: 900 });
+    },
+  ],
   // ka-ching for a normal score
-  coin: () =>
-    withAudio((ctx, t) => {
+  coin: [
+    (ctx, t) => {
       tone(ctx, { freq: 988, at: t, dur: 0.08, vol: 0.15 });
       tone(ctx, { freq: 1319, at: t + 0.08, dur: 0.3, vol: 0.15 });
-    }),
+    },
+    (ctx, t) => {
+      [1047, 1319, 1568].forEach((f, i) => tone(ctx, { freq: f, at: t + i * 0.06, dur: 0.18, type: "triangle", vol: 0.18 }));
+    },
+    // cash register
+    (ctx, t) => {
+      noiseBurst(ctx, { at: t, dur: 0.06, vol: 0.25, from: 4000, to: 2500 });
+      tone(ctx, { freq: 2093, at: t + 0.07, dur: 0.5, type: "sine", vol: 0.16 });
+      tone(ctx, { freq: 2637, at: t + 0.07, dur: 0.5, type: "sine", vol: 0.08 });
+    },
+    (ctx, t) => tone(ctx, { freq: 660, to: 1320, at: t, dur: 0.16, type: "square", vol: 0.12 }),
+  ],
   // ta-da-da-DAAA for a new leader
-  fanfare: () =>
-    withAudio((ctx, t) => {
-      [523, 659, 784].forEach((f, i) =>
-        tone(ctx, { freq: f, at: t + i * 0.12, dur: 0.12, type: "triangle", vol: 0.25 })
+  fanfare: [
+    (ctx, t) => {
+      [523, 659, 784].forEach((f, i) => tone(ctx, { freq: f, at: t + i * 0.12, dur: 0.12, type: "triangle", vol: 0.25 }));
+      [1047, 784, 659].forEach((f) => tone(ctx, { freq: f, at: t + 0.36, dur: 0.7, type: "square", vol: 0.08, cutoff: 3000 }));
+    },
+    (ctx, t) => {
+      [392, 392, 392, 523].forEach((f, i) =>
+        tone(ctx, { freq: f, at: t + i * 0.14, dur: i === 3 ? 0.8 : 0.1, type: "sawtooth", vol: 0.13, cutoff: 2600 })
       );
-      [1047, 784, 659].forEach((f) =>
-        tone(ctx, { freq: f, at: t + 0.36, dur: 0.7, type: "square", vol: 0.08, cutoff: 3000 })
-      );
-    }),
+    },
+    (ctx, t) => {
+      [587, 740, 880, 1175].forEach((f, i) => tone(ctx, { freq: f, at: t + i * 0.09, dur: 0.5, type: "triangle", vol: 0.18 }));
+    },
+  ],
   // big victory fanfare for crossing 200
-  victory: () =>
-    withAudio((ctx, t) => {
+  victory: [
+    (ctx, t) => {
       const notes = [523, 523, 523, 698, 880, 784, 698, 1047];
       const times = [0, 0.13, 0.26, 0.4, 0.62, 0.84, 1.0, 1.2];
       notes.forEach((f, i) =>
         tone(ctx, { freq: f, at: t + times[i], dur: i === 7 ? 1.2 : 0.14, type: "square", vol: 0.14, cutoff: 3500 })
       );
-      [523, 659, 784].forEach((f) =>
-        tone(ctx, { freq: f, at: t + 1.2, dur: 1.2, type: "triangle", vol: 0.12 })
+      [523, 659, 784].forEach((f) => tone(ctx, { freq: f, at: t + 1.2, dur: 1.2, type: "triangle", vol: 0.12 }));
+    },
+    (ctx, t) => {
+      [392, 523, 659, 784, 659, 784].forEach((f, i) =>
+        tone(ctx, { freq: f, at: t + i * 0.15, dur: i === 5 ? 1.1 : 0.14, type: "sawtooth", vol: 0.12, cutoff: 3000 })
       );
-    }),
+      [523, 659, 784, 1047].forEach((f) => tone(ctx, { freq: f, at: t + 0.9, dur: 1.2, type: "triangle", vol: 0.1 }));
+    },
+  ],
   // honk honk — someone new is the clown
-  honk: () =>
-    withAudio((ctx, t) => {
+  honk: [
+    (ctx, t) =>
       [0, 0.28].forEach((d) => {
         tone(ctx, { freq: 420, to: 330, at: t + d, dur: 0.22, type: "sawtooth", vol: 0.3, cutoff: 1600 });
         tone(ctx, { freq: 560, to: 440, at: t + d, dur: 0.22, type: "square", vol: 0.1, cutoff: 1600 });
-      });
-    }),
+      }),
+    (ctx, t) =>
+      [0, 0.16, 0.32].forEach((d) => tone(ctx, { freq: 480, to: 380, at: t + d, dur: 0.13, type: "sawtooth", vol: 0.28, cutoff: 1700 })),
+    // one long sad honk
+    (ctx, t) => tone(ctx, { freq: 400, to: 280, at: t, dur: 0.8, type: "sawtooth", vol: 0.3, cutoff: 1500, wobble: { rate: 7, depth: 12 } }),
+  ],
   // bloop for a new player
-  pop: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 300, to: 900, at: t, dur: 0.12, type: "sine", vol: 0.35 });
-    }),
+  pop: [
+    (ctx, t) => tone(ctx, { freq: 300, to: 900, at: t, dur: 0.12, type: "sine", vol: 0.35 }),
+    (ctx, t) => tone(ctx, { freq: 500, to: 1400, at: t, dur: 0.09, type: "sine", vol: 0.3 }),
+    (ctx, t) => {
+      tone(ctx, { freq: 400, to: 800, at: t, dur: 0.07, type: "sine", vol: 0.3 });
+      tone(ctx, { freq: 600, to: 1200, at: t + 0.08, dur: 0.07, type: "sine", vol: 0.3 });
+    },
+  ],
   // down the drain for a removed player
-  flush: () =>
-    withAudio((ctx, t) => {
+  flush: [
+    (ctx, t) => {
       tone(ctx, { freq: 700, to: 60, at: t, dur: 0.9, type: "sine", vol: 0.35, wobble: { rate: 14, depth: 40 } });
       noiseBurst(ctx, { at: t, dur: 0.9, vol: 0.12, from: 2500, to: 200 });
-    }),
+    },
+    (ctx, t) => {
+      noiseBurst(ctx, { at: t, dur: 1.4, vol: 0.25, from: 1800, to: 150 });
+      tone(ctx, { freq: 500, to: 80, at: t + 0.2, dur: 1.1, type: "sine", vol: 0.25, wobble: { rate: 9, depth: 60 } });
+    },
+  ],
+  // bright "all clear" chime when the cheat scan finishes
+  allClear: [
+    (ctx, t) => [880, 1109, 1319, 1760].forEach((f, i) => tone(ctx, { freq: f, at: t + i * 0.07, dur: 0.35, type: "sine", vol: 0.2 })),
+    (ctx, t) => [1319, 1760].forEach((f, i) => tone(ctx, { freq: f, at: t + i * 0.12, dur: 0.6, type: "sine", vol: 0.22 })),
+  ],
+  // BWAAP BWAAP BWAAAAAP for a Flip 7
+  airhorn: [
+    (ctx, t) =>
+      [[0, 0.18], [0.24, 0.18], [0.48, 0.75]].forEach(([d, len]) =>
+        [466, 587, 698, 932].forEach((f) =>
+          tone(ctx, { freq: f * 1.03, to: f, at: t + d, dur: len, type: "sawtooth", vol: 0.09, cutoff: 3200 })
+        )
+      ),
+    (ctx, t) =>
+      [[0, 0.9]].forEach(([d, len]) =>
+        [440, 554, 659, 880].forEach((f) =>
+          tone(ctx, { freq: f * 1.04, to: f, at: t + d, dur: len, type: "sawtooth", vol: 0.1, cutoff: 3200 })
+        )
+      ),
+    (ctx, t) => {
+      for (let i = 0; i < 5; i++) {
+        [466, 587, 698].forEach((f) =>
+          tone(ctx, { freq: f * 1.03, to: f, at: t + i * 0.14, dur: i === 4 ? 0.6 : 0.1, type: "sawtooth", vol: 0.1, cutoff: 3200 })
+        );
+      }
+    },
+  ],
+  // wrong-answer buzzer for a confession
+  buzzer: [
+    (ctx, t) => {
+      tone(ctx, { freq: 110, at: t, dur: 0.6, type: "sawtooth", vol: 0.3, cutoff: 900 });
+      tone(ctx, { freq: 116, at: t, dur: 0.6, type: "sawtooth", vol: 0.3, cutoff: 900 });
+    },
+    (ctx, t) =>
+      [0, 0.25].forEach((d) => {
+        tone(ctx, { freq: 150, at: t + d, dur: 0.2, type: "square", vol: 0.2, cutoff: 1000 });
+        tone(ctx, { freq: 156, at: t + d, dur: 0.2, type: "square", vol: 0.2, cutoff: 1000 });
+      }),
+  ],
+  // boing + raspberry for an incoming taunt
+  boing: [
+    (ctx, t) => {
+      tone(ctx, { freq: 180, to: 520, at: t, dur: 0.18, type: "sine", vol: 0.35 });
+      tone(ctx, { freq: 520, to: 160, at: t + 0.18, dur: 0.3, type: "sine", vol: 0.3, wobble: { rate: 18, depth: 30 } });
+      flutter(ctx, { at: t + 0.5, dur: 0.35, from: 110, to: 90, rate: 38, vol: 0.25, cutoff: 900 });
+    },
+    (ctx, t) => tone(ctx, { freq: 150, to: 600, at: t, dur: 0.6, type: "sine", vol: 0.35, wobble: { rate: 22, depth: 60 } }),
+    (ctx, t) => [0, 0.2, 0.36].forEach((d, i) => tone(ctx, { freq: 200 + i * 80, to: 700 + i * 100, at: t + d, dur: 0.15, type: "sine", vol: 0.3 })),
+  ],
+  fart: fartVariants,
+  // quack quack
+  quack: [
+    (ctx, t) =>
+      [0, 0.24].forEach((d) =>
+        tone(ctx, { freq: 620, to: 380, at: t + d, dur: 0.16, type: "sawtooth", vol: 0.25, cutoff: 1400, wobble: { rate: 40, depth: 30 } })
+      ),
+    (ctx, t) => tone(ctx, { freq: 640, to: 330, at: t, dur: 0.4, type: "sawtooth", vol: 0.26, cutoff: 1400, wobble: { rate: 36, depth: 40 } }),
+    (ctx, t) =>
+      [0, 0.16, 0.32, 0.48].forEach((d) =>
+        tone(ctx, { freq: rand(560, 680), to: 380, at: t + d, dur: 0.12, type: "sawtooth", vol: 0.24, cutoff: 1400, wobble: { rate: 40, depth: 30 } })
+      ),
+  ],
+  // bawk bawk bawwwk
+  chicken: [
+    (ctx, t) => {
+      tone(ctx, { freq: 720, to: 880, at: t, dur: 0.1, type: "square", vol: 0.13, cutoff: 2200 });
+      tone(ctx, { freq: 720, to: 880, at: t + 0.16, dur: 0.1, type: "square", vol: 0.13, cutoff: 2200 });
+      tone(ctx, { freq: 950, to: 520, at: t + 0.34, dur: 0.45, type: "square", vol: 0.14, cutoff: 2200, wobble: { rate: 12, depth: 40 } });
+    },
+    (ctx, t) => {
+      for (let i = 0; i < 5; i++) tone(ctx, { freq: 700, to: 900, at: t + i * 0.12, dur: 0.08, type: "square", vol: 0.12, cutoff: 2200 });
+      tone(ctx, { freq: 1000, to: 600, at: t + 0.65, dur: 0.6, type: "square", vol: 0.14, cutoff: 2200, wobble: { rate: 10, depth: 50 } });
+    },
+  ],
+  // mmmm-OOOOOO
+  moo: [
+    (ctx, t) => {
+      tone(ctx, { freq: 115, to: 150, at: t, dur: 0.3, type: "sawtooth", vol: 0.3, cutoff: 380 });
+      tone(ctx, { freq: 150, to: 98, at: t + 0.28, dur: 1.1, type: "sawtooth", vol: 0.34, cutoff: 750, wobble: { rate: 5, depth: 4 } });
+      tone(ctx, { freq: 300, to: 196, at: t + 0.28, dur: 1.1, type: "triangle", vol: 0.08, cutoff: 1200 });
+    },
+    (ctx, t) => {
+      tone(ctx, { freq: 90, to: 130, at: t, dur: 0.5, type: "sawtooth", vol: 0.32, cutoff: 500 });
+      tone(ctx, { freq: 130, to: 80, at: t + 0.48, dur: 1.5, type: "sawtooth", vol: 0.34, cutoff: 650, wobble: { rate: 4, depth: 5 } });
+    },
+  ],
+  // ba-dum-tss
+  rimshot: [
+    (ctx, t) => {
+      tone(ctx, { freq: 200, to: 110, at: t, dur: 0.14, type: "sine", vol: 0.45 });
+      tone(ctx, { freq: 150, to: 80, at: t + 0.16, dur: 0.16, type: "sine", vol: 0.45 });
+      noiseBurst(ctx, { at: t + 0.36, dur: 0.7, vol: 0.18, from: 9000, to: 6000 });
+    },
+    (ctx, t) => {
+      [0, 0.12, 0.24].forEach((d) => tone(ctx, { freq: 180, to: 100, at: t + d, dur: 0.1, type: "sine", vol: 0.4 }));
+      noiseBurst(ctx, { at: t + 0.4, dur: 1.0, vol: 0.2, from: 10000, to: 5000 });
+    },
+  ],
+  // zzz... snort
+  snore: [
+    (ctx, t) => {
+      noiseBurst(ctx, { at: t, dur: 0.9, vol: 0.22, from: 250, to: 500 });
+      tone(ctx, { freq: 70, at: t + 0.1, dur: 0.8, type: "sawtooth", vol: 0.25, cutoff: 400, wobble: { rate: 22, depth: 15 } });
+      noiseBurst(ctx, { at: t + 1.1, dur: 0.6, vol: 0.12, from: 900, to: 300 });
+    },
+    (ctx, t) => {
+      flutter(ctx, { at: t, dur: 1.1, from: 55, to: 65, rate: 18, vol: 0.3, cutoff: 350, noise: 0.35 });
+      tone(ctx, { freq: 900, to: 1500, at: t + 1.3, dur: 0.35, type: "sine", vol: 0.1 });
+    },
+  ],
+  // chirp chirp... chirp chirp
+  crickets: [
+    (ctx, t) => {
+      for (let n = 0; n < 4; n++) {
+        for (let c = 0; c < 3; c++) tone(ctx, { freq: 4400, at: t + n * 0.55 + c * 0.05, dur: 0.035, type: "sine", vol: 0.12, cutoff: 8000 });
+      }
+    },
+    (ctx, t) => {
+      for (let n = 0; n < 6; n++) {
+        for (let c = 0; c < 2; c++) tone(ctx, { freq: rand(3900, 4700), at: t + n * 0.4 + c * 0.06, dur: 0.04, type: "sine", vol: 0.1, cutoff: 8000 });
+      }
+    },
+  ],
+  // mwah
+  kiss: [
+    (ctx, t) => {
+      noiseBurst(ctx, { at: t, dur: 0.05, vol: 0.3, from: 3000, to: 1500 });
+      tone(ctx, { freq: 380, to: 760, at: t + 0.04, dur: 0.28, type: "sine", vol: 0.3 });
+    },
+    (ctx, t) =>
+      [0, 0.3].forEach((d) => {
+        noiseBurst(ctx, { at: t + d, dur: 0.04, vol: 0.3, from: 3500, to: 1800 });
+        tone(ctx, { freq: 450, to: 900, at: t + d + 0.03, dur: 0.18, type: "sine", vol: 0.26 });
+      }),
+  ],
+  // clap.......clap.....clap...clap..clap
+  slowClap: [
+    (ctx, t) => [0, 0.75, 1.35, 1.8, 2.15, 2.42].forEach((d) => noiseBurst(ctx, { at: t + d, dur: 0.09, vol: 0.4, from: 2200, to: 1000 })),
+    (ctx, t) => [0, 0.9, 1.8, 2.7].forEach((d) => noiseBurst(ctx, { at: t + d, dur: 0.1, vol: 0.4, from: 2000, to: 900 })),
+  ],
+  // a few bars of a bouncy dance beat for the 200 mascot
+  danceBeat: [
+    (ctx, t) => {
+      const beat = rand(0.21, 0.26);
+      const bass = [131, 131, 196, 175, 131, 131, 233, 196];
+      const lead = [523, 659, 784, 659, 698, 880, 784, 1047];
+      for (let bar = 0; bar < 3; bar++) {
+        for (let i = 0; i < 8; i++) {
+          const at = t + (bar * 8 + i) * beat;
+          if (i % 2 === 0) tone(ctx, { freq: 150, to: 45, at, dur: 0.16, type: "sine", vol: 0.5 });
+          noiseBurst(ctx, { at: at + beat / 2, dur: 0.05, vol: 0.08, from: 9000, to: 7000 });
+          tone(ctx, { freq: bass[i], at, dur: beat * 0.9, type: "square", vol: 0.09, cutoff: 700 });
+          if (bar > 0) tone(ctx, { freq: lead[(i + bar) % 8], at, dur: beat * 0.8, type: "triangle", vol: 0.1 });
+        }
+      }
+      [523, 659, 784, 1047].forEach((f) => tone(ctx, { freq: f, at: t + 24 * beat, dur: 0.9, type: "triangle", vol: 0.1 }));
+    },
+  ],
+  // descending slide whistle for reset / new game
+  slide: [
+    (ctx, t) => tone(ctx, { freq: 1800, to: 250, at: t, dur: 0.7, type: "sine", vol: 0.3 }),
+    (ctx, t) => {
+      tone(ctx, { freq: 400, to: 1600, at: t, dur: 0.35, type: "sine", vol: 0.28 });
+      tone(ctx, { freq: 1600, to: 300, at: t + 0.35, dur: 0.5, type: "sine", vol: 0.28 });
+    },
+  ],
+  // new taunts
+  burp: [
+    (ctx, t) => flutter(ctx, { at: t, dur: 0.7, from: 110, to: 80, rate: 55, rateTo: 40, vol: 0.4, cutoff: 900, noise: 0.08 }),
+    (ctx, t) => flutter(ctx, { at: t, dur: 1.3, from: 95, to: 70, rate: 48, rateTo: 30, vol: 0.42, cutoff: 800, noise: 0.1 }),
+    (ctx, t) => flutter(ctx, { at: t, dur: 0.35, from: 150, to: 120, rate: 60, vol: 0.35, cutoff: 1100, noise: 0.05 }),
+  ],
+  laugh: [
+    (ctx, t) => {
+      for (let i = 0; i < 5; i++) {
+        tone(ctx, { freq: 330 - i * 15, to: 280 - i * 15, at: t + i * 0.17, dur: 0.12, type: "sawtooth", vol: 0.2, cutoff: 1300 });
+        noiseBurst(ctx, { at: t + i * 0.17, dur: 0.05, vol: 0.1, from: 2500, to: 1500 });
+      }
+    },
+    (ctx, t) => {
+      for (let i = 0; i < 6; i++) tone(ctx, { freq: 520 + (i % 2) * 40, to: 450, at: t + i * 0.13, dur: 0.09, type: "triangle", vol: 0.2 });
+    },
+  ],
+  bruh: [
+    (ctx, t) => flutter(ctx, { at: t, dur: 0.6, from: 120, to: 95, rate: 70, vol: 0.32, cutoff: 700, noise: 0.05 }),
+  ],
+  boo: [
+    (ctx, t) => tone(ctx, { freq: 160, to: 110, at: t, dur: 1.2, type: "sawtooth", vol: 0.25, cutoff: 600, wobble: { rate: 5, depth: 6 } }),
+  ],
+  meow: [
+    (ctx, t) => {
+      tone(ctx, { freq: 600, to: 900, at: t, dur: 0.25, type: "sawtooth", vol: 0.16, cutoff: 2200 });
+      tone(ctx, { freq: 900, to: 500, at: t + 0.25, dur: 0.45, type: "sawtooth", vol: 0.16, cutoff: 2200, wobble: { rate: 7, depth: 20 } });
+    },
+    (ctx, t) => tone(ctx, { freq: 700, to: 1100, at: t, dur: 0.3, type: "sawtooth", vol: 0.15, cutoff: 2600, wobble: { rate: 9, depth: 25 } }),
+  ],
+  bark: [
+    (ctx, t) =>
+      [0, 0.28].forEach((d) => {
+        tone(ctx, { freq: 380, to: 220, at: t + d, dur: 0.14, type: "sawtooth", vol: 0.3, cutoff: 1300 });
+        noiseBurst(ctx, { at: t + d, dur: 0.12, vol: 0.2, from: 1500, to: 600 });
+      }),
+    (ctx, t) => {
+      tone(ctx, { freq: 600, to: 300, at: t, dur: 0.12, type: "sawtooth", vol: 0.25, cutoff: 1800 });
+      noiseBurst(ctx, { at: t, dur: 0.1, vol: 0.2, from: 2200, to: 900 });
+    },
+  ],
+  whistle: [
+    (ctx, t) => {
+      tone(ctx, { freq: 900, to: 2200, at: t, dur: 0.3, type: "sine", vol: 0.25 });
+      tone(ctx, { freq: 1000, to: 2400, at: t + 0.4, dur: 0.18, type: "sine", vol: 0.25 });
+      tone(ctx, { freq: 2400, to: 700, at: t + 0.58, dur: 0.5, type: "sine", vol: 0.25 });
+    },
+  ],
+};
+
+/** Last variant played per sound, so the same one doesn't play twice in a row. */
+const lastPick = {};
+
+/**
+ * Picks a random version of a sound — a synthesized variant or one of the real
+ * clips in sounds/<name>/ — and plays it. Clips that haven't loaded yet are
+ * skipped this time.
+ */
+function playSound(name) {
+  return withAudio((ctx, t) => {
+    preloadClips();
+    const synth = (SYNTH[name] || []).map((fn) => ({ kind: "synth", fn }));
+    const clips = (soundFiles[name] || [])
+      .map((url) => ({ kind: "clip", url, buffer: clipCache.get(url) }))
+      .filter((c) => c.buffer instanceof AudioBuffer);
+    let options = [...synth, ...clips];
+    if (options.length > 1) options = options.filter((_, i) => i !== lastPick[name]);
+    if (!options.length) return;
+    const all = [...synth, ...clips];
+    const choice = options[Math.floor(Math.random() * options.length)];
+    lastPick[name] = all.indexOf(choice);
+    if (choice.kind === "clip") {
+      playClip(ctx, choice.buffer, t);
+      return;
+    }
+    pitchJitter = jitter(0.1);
+    try {
+      choice.fn(ctx, t);
+    } finally {
+      pitchJitter = 1;
+    }
+  });
+}
+
+let sirenGain = null;
+
+const sfx = {
+  ...Object.fromEntries(Object.keys(SYNTH).map((name) => [name, () => playSound(name)])),
   // nee-naw siren while the cheat scan runs
   siren: (seconds) =>
     withAudio((ctx, t) => {
       sirenGain = ctx.createGain();
       sirenGain.gain.value = 1;
       sirenGain.connect(masterGain);
+      const hi = rand(820, 940);
       for (let i = 0; i * 0.45 < seconds; i++) {
-        tone(ctx, { freq: i % 2 ? 660 : 880, at: t + i * 0.45, dur: 0.42, type: "square", vol: 0.07, cutoff: 2000, out: sirenGain });
+        tone(ctx, { freq: i % 2 ? hi * 0.75 : hi, at: t + i * 0.45, dur: 0.42, type: "square", vol: 0.07, cutoff: 2000, out: sirenGain });
       }
     }),
   stopSiren: () => {
@@ -769,128 +1240,6 @@ const sfx = {
       sirenGain = null;
     }
   },
-  // bright "all clear" chime when the cheat scan finishes
-  allClear: () =>
-    withAudio((ctx, t) => {
-      [880, 1109, 1319, 1760].forEach((f, i) =>
-        tone(ctx, { freq: f, at: t + i * 0.07, dur: 0.35, type: "sine", vol: 0.2 })
-      );
-    }),
-  // BWAAP BWAAP BWAAAAAP for a Flip 7
-  airhorn: () =>
-    withAudio((ctx, t) => {
-      [
-        [0, 0.18],
-        [0.24, 0.18],
-        [0.48, 0.75],
-      ].forEach(([d, len]) => {
-        [466, 587, 698, 932].forEach((f) =>
-          tone(ctx, { freq: f * 1.03, to: f, at: t + d, dur: len, type: "sawtooth", vol: 0.09, cutoff: 3200 })
-        );
-      });
-    }),
-  // wrong-answer buzzer for a confession
-  buzzer: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 110, at: t, dur: 0.6, type: "sawtooth", vol: 0.3, cutoff: 900 });
-      tone(ctx, { freq: 116, at: t, dur: 0.6, type: "sawtooth", vol: 0.3, cutoff: 900 });
-    }),
-  // boing + raspberry for an incoming taunt
-  boing: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 180, to: 520, at: t, dur: 0.18, type: "sine", vol: 0.35 });
-      tone(ctx, { freq: 520, to: 160, at: t + 0.18, dur: 0.3, type: "sine", vol: 0.3, wobble: { rate: 18, depth: 30 } });
-      tone(ctx, { freq: 90, at: t + 0.5, dur: 0.35, type: "sawtooth", vol: 0.2, cutoff: 700, wobble: { rate: 30, depth: 25 } });
-    }),
-  // pffbbbt
-  fart: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 95, to: 60, at: t, dur: 0.75, type: "sawtooth", vol: 0.35, cutoff: 500, wobble: { rate: 28, depth: 22 } });
-      noiseBurst(ctx, { at: t, dur: 0.6, vol: 0.15, from: 400, to: 120 });
-    }),
-  // quack quack
-  quack: () =>
-    withAudio((ctx, t) => {
-      [0, 0.24].forEach((d) => {
-        tone(ctx, { freq: 620, to: 380, at: t + d, dur: 0.16, type: "sawtooth", vol: 0.25, cutoff: 1400, wobble: { rate: 40, depth: 30 } });
-      });
-    }),
-  // bawk bawk bawwwk
-  chicken: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 720, to: 880, at: t, dur: 0.1, type: "square", vol: 0.13, cutoff: 2200 });
-      tone(ctx, { freq: 720, to: 880, at: t + 0.16, dur: 0.1, type: "square", vol: 0.13, cutoff: 2200 });
-      tone(ctx, { freq: 950, to: 520, at: t + 0.34, dur: 0.45, type: "square", vol: 0.14, cutoff: 2200, wobble: { rate: 12, depth: 40 } });
-    }),
-  // mmmm-OOOOOO
-  moo: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 115, to: 150, at: t, dur: 0.3, type: "sawtooth", vol: 0.3, cutoff: 380 });
-      tone(ctx, { freq: 150, to: 98, at: t + 0.28, dur: 1.1, type: "sawtooth", vol: 0.34, cutoff: 750, wobble: { rate: 5, depth: 4 } });
-      // a second voice an octave up gives it that nasal "oo"
-      tone(ctx, { freq: 300, to: 196, at: t + 0.28, dur: 1.1, type: "triangle", vol: 0.08, cutoff: 1200 });
-    }),
-  // ba-dum-tss
-  rimshot: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 200, to: 110, at: t, dur: 0.14, type: "sine", vol: 0.45 });
-      tone(ctx, { freq: 150, to: 80, at: t + 0.16, dur: 0.16, type: "sine", vol: 0.45 });
-      noiseBurst(ctx, { at: t + 0.36, dur: 0.7, vol: 0.18, from: 9000, to: 6000 });
-    }),
-  // zzz... snort
-  snore: () =>
-    withAudio((ctx, t) => {
-      noiseBurst(ctx, { at: t, dur: 0.9, vol: 0.22, from: 250, to: 500 });
-      tone(ctx, { freq: 70, at: t + 0.1, dur: 0.8, type: "sawtooth", vol: 0.25, cutoff: 400, wobble: { rate: 22, depth: 15 } });
-      noiseBurst(ctx, { at: t + 1.1, dur: 0.6, vol: 0.12, from: 900, to: 300 });
-    }),
-  // chirp chirp... chirp chirp
-  crickets: () =>
-    withAudio((ctx, t) => {
-      for (let n = 0; n < 4; n++) {
-        for (let c = 0; c < 3; c++) {
-          tone(ctx, { freq: 4400, at: t + n * 0.55 + c * 0.05, dur: 0.035, type: "sine", vol: 0.12, cutoff: 8000 });
-        }
-      }
-    }),
-  // mwah
-  kiss: () =>
-    withAudio((ctx, t) => {
-      noiseBurst(ctx, { at: t, dur: 0.05, vol: 0.3, from: 3000, to: 1500 });
-      tone(ctx, { freq: 380, to: 760, at: t + 0.04, dur: 0.28, type: "sine", vol: 0.3 });
-    }),
-  // clap.......clap.....clap...clap..clap
-  slowClap: () =>
-    withAudio((ctx, t) => {
-      [0, 0.75, 1.35, 1.8, 2.15, 2.42].forEach((d) =>
-        noiseBurst(ctx, { at: t + d, dur: 0.09, vol: 0.4, from: 2200, to: 1000 })
-      );
-    }),
-  // a few bars of a bouncy dance beat for the 200 mascot
-  danceBeat: () =>
-    withAudio((ctx, t) => {
-      const beat = 0.24;
-      const bass = [131, 131, 196, 175, 131, 131, 233, 196];
-      const lead = [523, 659, 784, 659, 698, 880, 784, 1047];
-      for (let bar = 0; bar < 3; bar++) {
-        for (let i = 0; i < 8; i++) {
-          const at = t + (bar * 8 + i) * beat;
-          // kick on the beat, hi-hat on the off-beat
-          if (i % 2 === 0) tone(ctx, { freq: 150, to: 45, at, dur: 0.16, type: "sine", vol: 0.5 });
-          noiseBurst(ctx, { at: at + beat / 2, dur: 0.05, vol: 0.08, from: 9000, to: 7000 });
-          tone(ctx, { freq: bass[i], at, dur: beat * 0.9, type: "square", vol: 0.09, cutoff: 700 });
-          if (bar > 0) tone(ctx, { freq: lead[(i + bar) % 8], at, dur: beat * 0.8, type: "triangle", vol: 0.1 });
-        }
-      }
-      [523, 659, 784, 1047].forEach((f) =>
-        tone(ctx, { freq: f, at: t + 24 * beat, dur: 0.9, type: "triangle", vol: 0.1 })
-      );
-    }),
-  // descending slide whistle for reset / new game
-  slide: () =>
-    withAudio((ctx, t) => {
-      tone(ctx, { freq: 1800, to: 250, at: t, dur: 0.7, type: "sine", vol: 0.3 });
-    }),
 };
 
 function standings(list) {
@@ -1690,6 +2039,130 @@ async function undoLast(id) {
   if (done) sfx.slide();
 }
 
+/* ---------- Card picker: tap your cards instead of doing math ---------- */
+
+const NUMBER_CARDS = Array.from({ length: 13 }, (_, i) => i);
+const MODIFIER_CARDS = [2, 4, 6, 8, 10];
+
+/**
+ * Flip 7 scoring: number cards are summed, ×2 doubles only that sum, then the
+ * +modifiers are added. Seven number cards earns the bonus (added by addPoints).
+ */
+function scoreCards(numbers, modifiers, doubled) {
+  const base = numbers.reduce((a, n) => a + n, 0);
+  const cardPoints = (doubled ? base * 2 : base) + modifiers.reduce((a, m) => a + m, 0);
+  const flip7 = numbers.length === 7;
+  return { base, cardPoints, flip7, total: cardPoints + (flip7 ? FLIP7_BONUS : 0) };
+}
+
+/** Resolves with { cardPoints, flip7 } or null if cancelled. */
+function openCardPicker(name) {
+  return new Promise((resolve) => {
+    const numbers = new Set();
+    const modifiers = new Set();
+    let doubled = false;
+
+    const overlay = document.createElement("div");
+    overlay.className = "confirm-overlay cards-overlay";
+    overlay.innerHTML = `
+      <div class="cards-modal" role="dialog" aria-modal="true" aria-labelledby="cards-title">
+        <p id="cards-title" class="confirm-title">${escapeHtml(name)}'s cards</p>
+        <p class="cards-label">Number cards</p>
+        <div class="cards-grid cards-numbers">
+          ${NUMBER_CARDS.map((n) => `<button type="button" class="card-chip" data-num="${n}" aria-pressed="false">${n}</button>`).join("")}
+        </div>
+        <p class="cards-label">Modifiers</p>
+        <div class="cards-grid cards-mods">
+          <button type="button" class="card-chip card-x2" data-x2 aria-pressed="false">×2</button>
+          ${MODIFIER_CARDS.map((m) => `<button type="button" class="card-chip card-mod" data-mod="${m}" aria-pressed="false">+${m}</button>`).join("")}
+        </div>
+        <div class="cards-summary" aria-live="polite">
+          <p class="cards-math"></p>
+          <p class="cards-total"></p>
+        </div>
+        <div class="confirm-actions">
+          <button type="button" class="btn btn-ghost cards-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary cards-ok"></button>
+        </div>
+      </div>
+    `;
+
+    const mathEl = overlay.querySelector(".cards-math");
+    const totalEl = overlay.querySelector(".cards-total");
+    const okBtn = overlay.querySelector(".cards-ok");
+
+    const update = () => {
+      const nums = [...numbers].sort((a, b) => a - b);
+      const mods = [...modifiers].sort((a, b) => a - b);
+      const s = scoreCards(nums, mods, doubled);
+      const parts = [];
+      if (nums.length) parts.push(doubled ? `(${nums.join(" + ")}) × 2` : nums.join(" + "));
+      else if (doubled) parts.push("0 × 2");
+      mods.forEach((m) => parts.push(`+${m}`));
+      if (s.flip7) parts.push(`+${FLIP7_BONUS} Flip 7`);
+      mathEl.textContent = parts.length ? parts.join(" ") : "Tap the cards in front of you";
+      totalEl.textContent = `${s.total} points`;
+      totalEl.classList.toggle("is-flip7", s.flip7);
+      okBtn.textContent = s.flip7 ? `Flip 7! +${s.total}` : `Add ${s.total}`;
+      okBtn.classList.toggle("btn-flip7", s.flip7);
+      okBtn.classList.toggle("btn-primary", !s.flip7);
+      // Seven number cards is the max: you can't hold an eighth.
+      overlay.querySelectorAll("[data-num]").forEach((b) => {
+        b.disabled = !numbers.has(Number(b.dataset.num)) && numbers.size >= 7;
+      });
+    };
+
+    const toggle = (btn, on) => {
+      btn.classList.toggle("selected", on);
+      btn.setAttribute("aria-pressed", String(on));
+    };
+
+    overlay.querySelectorAll("[data-num]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const n = Number(b.dataset.num);
+        numbers.has(n) ? numbers.delete(n) : numbers.add(n);
+        toggle(b, numbers.has(n));
+        update();
+      });
+    });
+    overlay.querySelectorAll("[data-mod]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const m = Number(b.dataset.mod);
+        modifiers.has(m) ? modifiers.delete(m) : modifiers.add(m);
+        toggle(b, modifiers.has(m));
+        update();
+      });
+    });
+    const x2Btn = overlay.querySelector("[data-x2]");
+    x2Btn.addEventListener("click", () => {
+      doubled = !doubled;
+      toggle(x2Btn, doubled);
+      update();
+    });
+
+    const close = (result) => {
+      document.removeEventListener("keydown", onKey);
+      overlay.remove();
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") close(null);
+    };
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) close(null);
+    });
+    overlay.querySelector(".cards-cancel").addEventListener("click", () => close(null));
+    okBtn.addEventListener("click", () => {
+      const s = scoreCards([...numbers], [...modifiers], doubled);
+      close({ cardPoints: s.cardPoints, flip7: s.flip7 });
+    });
+    document.addEventListener("keydown", onKey);
+
+    update();
+    document.body.appendChild(overlay);
+  });
+}
+
 /* ---------- Cheat detector for suspiciously big rounds ---------- */
 
 const CHEAT_THRESHOLD = 40;
@@ -1930,7 +2403,7 @@ function playScoreSound(id, before, scoreBefore) {
   }
 }
 
-async function addPoints(id, rawValue, flip7 = false) {
+async function addPoints(id, rawValue, flip7 = false, { confirmed = false } = {}) {
   let trimmed = String(rawValue).trim();
   // Flip 7 with an empty box is just the +15 bonus.
   if (flip7 && trimmed === "") trimmed = "0";
@@ -1946,7 +2419,7 @@ async function addPoints(id, rawValue, flip7 = false) {
 
   const total = points + (flip7 ? FLIP7_BONUS : 0);
 
-  if (flip7) {
+  if (flip7 && !confirmed) {
     const ok = await confirmDialog({
       title: `Flip 7 for ${player.name}? 🎉`,
       message:
@@ -2114,6 +2587,13 @@ const TAUNTS = {
   clap: { emoji: "👏", label: "Slow clap", play: () => sfx.slowClap() },
   boing: { emoji: "🤪", label: "Boing", play: () => sfx.boing() },
   airhorn: { emoji: "📢", label: "Air horn", play: () => sfx.airhorn() },
+  burp: { emoji: "🤢", label: "Burp", play: () => sfx.burp() },
+  laugh: { emoji: "😂", label: "Laugh", play: () => sfx.laugh() },
+  bruh: { emoji: "😐", label: "Bruh", play: () => sfx.bruh() },
+  boo: { emoji: "👎", label: "Boo", play: () => sfx.boo() },
+  meow: { emoji: "🐱", label: "Meow", play: () => sfx.meow() },
+  bark: { emoji: "🐶", label: "Woof", play: () => sfx.bark() },
+  whistle: { emoji: "😏", label: "Wolf whistle", play: () => sfx.whistle() },
 };
 const TAUNT_TARGET_KEY = "flip7-taunt-target";
 const TAUNT_LIMIT = 3;
@@ -2384,32 +2864,67 @@ let joinAvatar = AVATARS[Math.floor(Math.random() * AVATARS.length)];
 function openAvatarPicker() {
   const mine = playerById(me.playerId);
   if (!mine || document.querySelector(".avatar-overlay")) return;
+  let picked = mine.avatar;
   const overlay = document.createElement("div");
   overlay.className = "taunt-overlay avatar-overlay";
   overlay.innerHTML = `
-    <div class="taunt-sheet" role="dialog" aria-modal="true" aria-labelledby="avatar-title">
-      <p id="avatar-title" class="taunt-title">Pick your avatar</p>
-      <p class="taunt-sub">Shows on your card, in taunts and on the score race.</p>
+    <form class="taunt-sheet" role="dialog" aria-modal="true" aria-labelledby="avatar-title">
+      <p id="avatar-title" class="taunt-title">Edit you</p>
+      <p class="taunt-sub">Your name and avatar show on your card, in taunts and on the score race.</p>
+      <input class="join-input profile-name" type="text" maxlength="24" autocomplete="off" autocapitalize="words" enterkeyhint="done" aria-label="Your name" value="${escapeHtml(mine.name)}" />
+      <p class="join-pick">Pick your avatar</p>
       ${avatarGrid(mine.avatar)}
-      <button type="button" class="btn btn-ghost taunt-cancel">Close</button>
-    </div>
+      <p class="join-error hidden" role="alert"></p>
+      <button type="submit" class="btn btn-primary profile-save">Save</button>
+      <button type="button" class="btn btn-ghost taunt-cancel">Cancel</button>
+    </form>
   `;
   const close = () => overlay.remove();
+  const form = overlay.querySelector("form");
+  const nameInput = overlay.querySelector(".profile-name");
+  const errorEl = overlay.querySelector(".join-error");
   overlay.addEventListener("click", (e) => {
     if (e.target === overlay) close();
   });
   overlay.querySelector(".taunt-cancel").addEventListener("click", close);
-  wireAvatarGrid(overlay, async (a) => {
+  wireAvatarGrid(overlay, (a) => {
+    picked = a;
+  });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = nameInput.value.trim();
+    if (!name) {
+      errorEl.textContent = "Type a name";
+      errorEl.classList.remove("hidden");
+      nameInput.focus();
+      return;
+    }
+    const saveBtn = overlay.querySelector(".profile-save");
+    saveBtn.disabled = true;
+    const base = `/api/players/${encodeURIComponent(mine.id)}`;
+    try {
+      if (name !== mine.name) {
+        const result = await api(`${base}/name`, { method: "POST", body: JSON.stringify({ name }) });
+        if (result.state && result.state.version > version) {
+          ingestState(result.state);
+          render();
+        }
+      }
+    } catch (err) {
+      errorEl.textContent = err.message || "Couldn't save that name";
+      errorEl.classList.remove("hidden");
+      saveBtn.disabled = false;
+      return;
+    }
     close();
-    const done = await mutate(() =>
-      api(`/api/players/${encodeURIComponent(mine.id)}/avatar`, {
-        method: "POST",
-        body: JSON.stringify({ avatar: a }),
-      })
-    );
-    if (done) sfx.pop();
+    if (picked !== mine.avatar) {
+      await mutate(() => api(`${base}/avatar`, { method: "POST", body: JSON.stringify({ avatar: picked }) }));
+    }
+    sfx.pop();
   });
   document.body.appendChild(overlay);
+  nameInput.focus();
+  nameInput.select();
 }
 
 function openJoinScreen(notice = "") {
